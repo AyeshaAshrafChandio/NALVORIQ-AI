@@ -1,0 +1,6 @@
+{
+  "name": "NALVORIQ AI",
+  "description": "Report Early. Respond Smartly. Prevent Urban Flooding. An agentic civic-tech platform for urban drainage reporting, AI risk assessment, duplicate detection, and verified cleanup coordination.",
+  "requestFramePermissions": ["geolocation", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

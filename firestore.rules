@@ -1,0 +1,556 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        request.auth.token.firebase.sign_in_provider == 'password'
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Zero hardcoded admin emails: purely governed by authoritative /admins/{uid} collection
+    function isAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data) || (data[field] is bool);
+    }
+
+    function isOptionalNumberRange(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isBoundedStringList(val, maxItems) {
+      return val is list && val.size() <= maxItems && (val.size() == 0 || (val[0] is string && val[0].size() <= 500));
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'phone', 'role', 'teamId', 'neighborhood', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && isOptionalString(data, 'phone', 30)
+        && isOptionalString(data, 'teamId', 128)
+        && isOptionalString(data, 'neighborhood', 120)
+        && data.role in ['resident', 'team_member', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminGrant(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'grantedByUid', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedByUid', 'createdAt'])
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && isValidId(data.grantedByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBootstrapLock(data) {
+      return data.keys().hasAll(['claimedByUid', 'claimedAt'])
+        && data.keys().hasOnly(['claimedByUid', 'claimedAt'])
+        && isValidId(data.claimedByUid)
+        && data.claimedAt is timestamp;
+    }
+
+    function isValidMediaAsset(data, assetId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'purpose', 'cloudinaryUrl', 'cloudinaryPublicId',
+          'resourceType', 'format', 'bytes', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'purpose', 'cloudinaryUrl', 'cloudinaryPublicId',
+          'resourceType', 'format', 'bytes', 'reportId', 'taskId', 'createdAt'
+        ])
+        && data.id == assetId
+        && isValidId(data.ownerUid)
+        && data.purpose in ['report_photo', 'voice_note', 'evidence_before', 'evidence_after']
+        && data.cloudinaryUrl is string && data.cloudinaryUrl.size() >= 10 && data.cloudinaryUrl.size() <= 1000
+        && data.cloudinaryPublicId is string && data.cloudinaryPublicId.size() >= 1 && data.cloudinaryPublicId.size() <= 300
+        && data.resourceType in ['image', 'video', 'raw']
+        && data.format is string && data.format.size() >= 1 && data.format.size() <= 20
+        && data.bytes is number && data.bytes > 0 && data.bytes <= 10485760
+        && isOptionalString(data, 'reportId', 128)
+        && isOptionalString(data, 'taskId', 128)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDrainReport(data, reportId) {
+      return data.keys().hasAll(['id', 'reporterId', 'reporterName', 'visibility', 'category', 'description', 'lat', 'lng', 'locationSource', 'imageUrl', 'status', 'priority', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'reporterId', 'reporterName', 'visibility', 'category', 'description',
+          'lat', 'lng', 'publicLat', 'publicLng', 'hideExactLocationPublicly',
+          'addressLabel', 'locationSource', 'imageUrl', 'imagePublicId', 'imageResourceType',
+          'voiceNoteUrl', 'voiceNotePublicId', 'voiceNoteResourceType',
+          'status', 'priority', 'priorityReason', 'aiAnalysisId', 'possibleDuplicateIds',
+          'duplicateOfId', 'assignedTeamId', 'assignedTaskId',
+          'proposedTeamId', 'proposedTeamReason', 'rejectionReason',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == reportId
+        && isValidId(data.reporterId)
+        && data.reporterName is string && data.reporterName.size() >= 1 && data.reporterName.size() <= 100
+        && data.visibility == 'civic_public'
+        && data.category in ['Blocked drain', 'Overflowing gutter', 'Water accumulation', 'Road flooding', 'Drainage blockage', 'Other drainage-related issue']
+        && data.description is string && data.description.size() >= 5 && data.description.size() <= 2000
+        && data.lat is number && data.lat >= -90 && data.lat <= 90
+        && data.lng is number && data.lng >= -180 && data.lng <= 180
+        && isOptionalNumberRange(data, 'publicLat', -90, 90)
+        && isOptionalNumberRange(data, 'publicLng', -180, 180)
+        && isOptionalBool(data, 'hideExactLocationPublicly')
+        && isOptionalString(data, 'addressLabel', 250)
+        && data.locationSource in ['gps', 'map_pin']
+        && data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 1000
+        && isOptionalString(data, 'imagePublicId', 300)
+        && (!('imageResourceType' in data) || data.imageResourceType in ['image', 'video', 'raw'])
+        && isOptionalString(data, 'voiceNoteUrl', 1000)
+        && isOptionalString(data, 'voiceNotePublicId', 300)
+        && (!('voiceNoteResourceType' in data) || data.voiceNoteResourceType in ['image', 'video', 'raw'])
+        && data.status in ['submitted', 'ai_analyzed', 'awaiting_review', 'assignment_proposed', 'assigned', 'in_progress', 'evidence_submitted', 'under_review', 'completed', 'merged_duplicate', 'rejected']
+        && data.priority in ['Critical', 'High', 'Medium', 'Low']
+        && isOptionalString(data, 'priorityReason', 600)
+        && isOptionalString(data, 'aiAnalysisId', 128)
+        && (!('possibleDuplicateIds' in data) || isBoundedStringList(data.possibleDuplicateIds, 15))
+        && isOptionalString(data, 'duplicateOfId', 128)
+        && isOptionalString(data, 'assignedTeamId', 128)
+        && isOptionalString(data, 'assignedTaskId', 128)
+        && isOptionalString(data, 'proposedTeamId', 128)
+        && isOptionalString(data, 'proposedTeamReason', 600)
+        && isOptionalString(data, 'rejectionReason', 600)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReportAnalysis(data, analysisId) {
+      return data.keys().hasAll([
+          'id', 'reportId', 'analyzerUid', 'visibility', 'observedFromImage',
+          'reportedByUser', 'inferredDetails', 'unknownOrMissing', 'issueType',
+          'visibleDrainageCondition', 'waterAccumulationLevel', 'recommendedPriority',
+          'priorityCriteria', 'confidenceScore', 'confidenceReasoning', 'recommendedAction',
+          'estimateDisclaimer', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'reportId', 'analyzerUid', 'visibility', 'observedFromImage',
+          'reportedByUser', 'inferredDetails', 'unknownOrMissing', 'clarificationQuestions',
+          'issueType', 'visibleDrainageCondition', 'waterAccumulationLevel',
+          'recommendedPriority', 'priorityCriteria', 'confidenceScore',
+          'confidenceReasoning', 'recommendedAction', 'estimateDisclaimer',
+          'duplicateCandidates', 'toolCallsExecuted', 'createdAt'
+        ])
+        && data.id == analysisId
+        && isValidId(data.reportId)
+        && isValidId(data.analyzerUid)
+        && data.visibility == 'civic_public'
+        && isBoundedStringList(data.observedFromImage, 20)
+        && isBoundedStringList(data.reportedByUser, 20)
+        && isBoundedStringList(data.inferredDetails, 20)
+        && isBoundedStringList(data.unknownOrMissing, 20)
+        && (!('clarificationQuestions' in data) || isBoundedStringList(data.clarificationQuestions, 10))
+        && data.issueType is string && data.issueType.size() >= 1 && data.issueType.size() <= 100
+        && data.visibleDrainageCondition is string && data.visibleDrainageCondition.size() >= 1 && data.visibleDrainageCondition.size() <= 400
+        && data.waterAccumulationLevel in ['none', 'minor', 'moderate', 'severe', 'unclear']
+        && data.recommendedPriority in ['Critical', 'High', 'Medium', 'Low']
+        && isBoundedStringList(data.priorityCriteria, 15)
+        && data.confidenceScore is number && data.confidenceScore >= 0 && data.confidenceScore <= 1
+        && data.confidenceReasoning is string && data.confidenceReasoning.size() >= 1 && data.confidenceReasoning.size() <= 600
+        && data.recommendedAction is string && data.recommendedAction.size() >= 1 && data.recommendedAction.size() <= 400
+        && data.estimateDisclaimer is string && data.estimateDisclaimer.size() >= 1 && data.estimateDisclaimer.size() <= 300
+        && (!('duplicateCandidates' in data) || (data.duplicateCandidates is list && data.duplicateCandidates.size() <= 15))
+        && (!('toolCallsExecuted' in data) || (data.toolCallsExecuted is list && data.toolCallsExecuted.size() <= 25))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCleanupTeam(data, teamId) {
+      return data.keys().hasAll([
+          'id', 'name', 'contactName', 'contactPhone', 'serviceArea',
+          'serviceLat', 'serviceLng', 'serviceRadiusKm', 'capabilities',
+          'availability', 'verified', 'memberUids', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'contactName', 'contactPhone', 'contactEmail', 'serviceArea',
+          'serviceLat', 'serviceLng', 'serviceRadiusKm', 'capabilities',
+          'availability', 'verified', 'memberUids', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id == teamId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.contactName is string && data.contactName.size() >= 2 && data.contactName.size() <= 100
+        && data.contactPhone is string && data.contactPhone.size() >= 5 && data.contactPhone.size() <= 30
+        && isOptionalString(data, 'contactEmail', 160)
+        && data.serviceArea is string && data.serviceArea.size() >= 2 && data.serviceArea.size() <= 160
+        && data.serviceLat is number && data.serviceLat >= -90 && data.serviceLat <= 90
+        && data.serviceLng is number && data.serviceLng >= -180 && data.serviceLng <= 180
+        && data.serviceRadiusKm is number && data.serviceRadiusKm > 0 && data.serviceRadiusKm <= 500
+        && isBoundedStringList(data.capabilities, 15)
+        && data.availability in ['available', 'busy', 'offline']
+        && data.verified is bool
+        && isBoundedStringList(data.memberUids, 25)
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCleanupTask(data, taskId) {
+      return data.keys().hasAll([
+          'id', 'reportId', 'teamId', 'teamName', 'teamMemberUids',
+          'assignedByUid', 'status', 'priority', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'reportId', 'teamId', 'teamName', 'teamMemberUids',
+          'assignedByUid', 'status', 'priority', 'aiRecommendationReason',
+          'rejectionReason', 'progressNotes', 'latestEvidenceId', 'createdAt', 'updatedAt'
+        ])
+        && data.id == taskId
+        && isValidId(data.reportId)
+        && isValidId(data.teamId)
+        && data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 120
+        && isBoundedStringList(data.teamMemberUids, 25)
+        && isValidId(data.assignedByUid)
+        && data.status in ['assigned', 'accepted', 'rejected', 'in_progress', 'evidence_submitted', 'under_review', 'completed']
+        && data.priority in ['Critical', 'High', 'Medium', 'Low']
+        && isOptionalString(data, 'aiRecommendationReason', 600)
+        && isOptionalString(data, 'rejectionReason', 500)
+        && isOptionalString(data, 'progressNotes', 1000)
+        && isOptionalString(data, 'latestEvidenceId', 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCleanupEvidence(data, evidenceId) {
+      return data.keys().hasAll([
+          'id', 'taskId', 'reportId', 'teamId', 'submittedByUid',
+          'beforeImageUrl', 'afterImageUrl', 'completionNotes',
+          'aiVerificationStatus', 'adminDecision', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'taskId', 'reportId', 'reporterId', 'teamId', 'submittedByUid',
+          'beforeImageUrl', 'beforeImagePublicId', 'afterImageUrl', 'afterImagePublicId',
+          'completionNotes', 'aiVerificationStatus', 'aiVerificationSummary',
+          'aiObservedChanges', 'aiConcerns', 'aiConfidence', 'adminDecision',
+          'adminDecisionNotes', 'reviewedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id == evidenceId
+        && isValidId(data.taskId)
+        && isValidId(data.reportId)
+        && isOptionalString(data, 'reporterId', 128)
+        && isValidId(data.teamId)
+        && isValidId(data.submittedByUid)
+        && data.beforeImageUrl is string && data.beforeImageUrl.size() >= 1 && data.beforeImageUrl.size() <= 1000
+        && isOptionalString(data, 'beforeImagePublicId', 300)
+        && data.afterImageUrl is string && data.afterImageUrl.size() >= 1 && data.afterImageUrl.size() <= 1000
+        && isOptionalString(data, 'afterImagePublicId', 300)
+        && data.completionNotes is string && data.completionNotes.size() >= 3 && data.completionNotes.size() <= 1500
+        && data.aiVerificationStatus in ['pending', 'improved', 'uncertain', 'insufficient']
+        && isOptionalString(data, 'aiVerificationSummary', 800)
+        && (!('aiObservedChanges' in data) || isBoundedStringList(data.aiObservedChanges, 15))
+        && (!('aiConcerns' in data) || isBoundedStringList(data.aiConcerns, 15))
+        && (!('aiConfidence' in data) || (data.aiConfidence is number && data.aiConfidence >= 0 && data.aiConfidence <= 1))
+        && data.adminDecision in ['pending', 'approved', 'rejected']
+        && isOptionalString(data, 'adminDecisionNotes', 600)
+        && isOptionalString(data, 'reviewedByUid', 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data, notificationId) {
+      return data.keys().hasAll(['id', 'recipientUid', 'senderUid', 'title', 'message', 'type', 'read', 'createdAt'])
+        && data.keys().hasOnly(['id', 'recipientUid', 'senderUid', 'title', 'message', 'type', 'reportId', 'taskId', 'read', 'createdAt'])
+        && data.id == notificationId
+        && isValidId(data.recipientUid)
+        && isValidId(data.senderUid)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 600
+        && data.type in ['report_submitted', 'ai_analysis', 'assignment', 'task_update', 'evidence_submitted', 'review_decision']
+        && isOptionalString(data, 'reportId', 128)
+        && isOptionalString(data, 'taskId', 128)
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data, logId) {
+      return data.keys().hasAll(['id', 'actorUid', 'actorName', 'actorRole', 'action', 'entityType', 'entityId', 'details', 'createdAt'])
+        && data.keys().hasOnly(['id', 'actorUid', 'actorName', 'actorRole', 'action', 'entityType', 'entityId', 'details', 'createdAt'])
+        && data.id == logId
+        && isValidId(data.actorUid)
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
+        && data.actorRole in ['resident', 'team_member', 'admin', 'ai_agent']
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 120
+        && data.entityType in ['report', 'analysis', 'team', 'task', 'evidence', 'user', 'media']
+        && isValidId(data.entityId)
+        && data.details is string && data.details.size() >= 1 && data.details.size() <= 800
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. System Bootstrap Lock (one-time immutable lock for initial admin claim)
+    match /system/admin_bootstrap {
+      allow get: if isSignedIn();
+      allow create: if isSignedIn()
+        && isValidBootstrapLock(incoming())
+        && incoming().claimedByUid == request.auth.uid
+        && incoming().claimedAt == request.time
+        && !exists(/databases/$(database)/documents/system/admin_bootstrap)
+        && existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid));
+      allow update, delete: if false;
+    }
+
+    // 2. Users (PII Isolated; non-admin self-promotion blocked)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(userId) && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().role == 'resident' && !('teamId' in incoming()))
+        );
+      allow update: if isSignedIn() && isValidId(userId) && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().role == 'admin'
+            && !exists(/databases/$(database)/documents/system/admin_bootstrap)
+            && existsAfter(/databases/$(database)/documents/system/admin_bootstrap)) ||
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'neighborhood', 'updatedAt']))
+        );
+      allow delete: if isAdmin();
+    }
+
+    // 3. Admins Registry (atomic first-run bootstrap OR existing admin promotion)
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidId(userId) && isValidAdminGrant(incoming(), userId)
+        && incoming().createdAt == request.time
+        && (
+          isAdmin() ||
+          (userId == request.auth.uid
+            && incoming().grantedByUid == request.auth.uid
+            && !exists(/databases/$(database)/documents/system/admin_bootstrap)
+            && existsAfter(/databases/$(database)/documents/system/admin_bootstrap))
+        );
+      allow update, delete: if isAdmin();
+    }
+
+    // 4. Cloudinary Media Assets Registry (strict ownership)
+    match /media_assets/{assetId} {
+      allow get: if isValidId(assetId) && isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(assetId) && isValidMediaAsset(incoming(), assetId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(assetId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 5. Drainage Reports (enforced status transitions & terminal locking)
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && (resource.data.visibility == 'civic_public' || isAdmin());
+      allow list: if resource.data.visibility == 'civic_public' || isAdmin();
+      allow create: if isVerifiedUser() && isValidId(reportId) && isValidDrainReport(incoming(), reportId)
+        && incoming().reporterId == request.auth.uid
+        && incoming().status == 'submitted'
+        && !('assignedTeamId' in incoming())
+        && !('assignedTaskId' in incoming())
+        && !('duplicateOfId' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(reportId) && isValidDrainReport(incoming(), reportId)
+        && incoming().id == existing().id
+        && incoming().reporterId == existing().reporterId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status != 'completed'
+        && existing().status != 'merged_duplicate'
+        && (
+          // Admin transitions (completed strictly requires an assignedTaskId with latestEvidenceId)
+          (isAdmin() && (
+            incoming().status != 'completed' ||
+            (('assignedTaskId' in existing()) &&
+             ('latestEvidenceId' in get(/databases/$(database)/documents/cleanup_tasks/$(existing().assignedTaskId)).data))
+          )) ||
+          // Resident edits own un-assigned report details
+          (existing().reporterId == request.auth.uid
+            && existing().status in ['submitted', 'ai_analyzed', 'awaiting_review']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['description', 'addressLabel', 'updatedAt'])) ||
+          // AI Analysis attached right after submission (verifies analysis doc exists)
+          (existing().reporterId == request.auth.uid
+            && existing().status in ['submitted', 'ai_analyzed']
+            && incoming().status in ['ai_analyzed', 'awaiting_review']
+            && ('aiAnalysisId' in incoming())
+            && existsAfter(/databases/$(database)/documents/report_analyses/$(incoming().aiAnalysisId))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'priority', 'priorityReason', 'aiAnalysisId', 'possibleDuplicateIds', 'updatedAt'])) ||
+          // Assigned team member advances task-linked report status
+          (('assignedTaskId' in existing())
+            && request.auth.uid in get(/databases/$(database)/documents/cleanup_tasks/$(existing().assignedTaskId)).data.teamMemberUids
+            && incoming().status in ['in_progress', 'evidence_submitted', 'under_review', 'awaiting_review']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isAdmin();
+    }
+
+    // 6. AI Report Analyses
+    match /report_analyses/{analysisId} {
+      allow get: if isValidId(analysisId) && (resource.data.visibility == 'civic_public' || isAdmin());
+      allow list: if resource.data.visibility == 'civic_public' || isAdmin();
+      allow create: if isVerifiedUser() && isValidId(analysisId) && isValidReportAnalysis(incoming(), analysisId)
+        && incoming().analyzerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/reports/$(incoming().reportId));
+      allow update, delete: if isAdmin();
+    }
+
+    // 7. Cleanup Teams
+    match /cleanup_teams/{teamId} {
+      allow get: if isValidId(teamId) && (isAdmin() || (isSignedIn() && request.auth.uid in resource.data.memberUids));
+      allow list: if isAdmin() || (isSignedIn() && request.auth.uid in resource.data.memberUids);
+      allow create: if isAdmin() && isValidId(teamId) && isValidCleanupTeam(incoming(), teamId)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(teamId) && isValidCleanupTeam(incoming(), teamId)
+        && incoming().id == existing().id
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (request.auth.uid in existing().memberUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['availability', 'updatedAt']))
+        );
+      allow delete: if isAdmin();
+    }
+
+    // 8. Cleanup Tasks
+    match /cleanup_tasks/{taskId} {
+      allow get: if isValidId(taskId) && (isAdmin() || (isSignedIn() && request.auth.uid in resource.data.teamMemberUids));
+      allow list: if isAdmin() || (isSignedIn() && request.auth.uid in resource.data.teamMemberUids);
+      allow create: if isAdmin() && isValidId(taskId) && isValidCleanupTask(incoming(), taskId)
+        && incoming().assignedByUid == request.auth.uid
+        && incoming().status == 'assigned'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/reports/$(incoming().reportId))
+        && exists(/databases/$(database)/documents/cleanup_teams/$(incoming().teamId));
+      allow update: if isVerifiedUser() && isValidId(taskId) && isValidCleanupTask(incoming(), taskId)
+        && incoming().id == existing().id
+        && incoming().reportId == existing().reportId
+        && incoming().teamId == existing().teamId
+        && incoming().assignedByUid == existing().assignedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status != 'completed'
+        && (
+          isAdmin() ||
+          (request.auth.uid in existing().teamMemberUids && (
+            (existing().status == 'assigned'
+              && incoming().status in ['accepted', 'rejected']
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'rejectionReason', 'progressNotes', 'updatedAt']))
+            ||
+            (existing().status in ['accepted', 'in_progress']
+              && incoming().status in ['in_progress', 'evidence_submitted', 'under_review']
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progressNotes', 'latestEvidenceId', 'updatedAt']))
+          ))
+        );
+      allow delete: if isAdmin();
+    }
+
+    // 9. Cleanup Evidence
+    match /cleanup_evidence/{evidenceId} {
+      allow get: if isValidId(evidenceId) && (isAdmin() || (isSignedIn() && (resource.data.submittedByUid == request.auth.uid || resource.data.reporterId == request.auth.uid)));
+      allow list: if isAdmin() || (isSignedIn() && (resource.data.submittedByUid == request.auth.uid || resource.data.reporterId == request.auth.uid));
+      allow create: if isVerifiedUser() && isValidId(evidenceId) && isValidCleanupEvidence(incoming(), evidenceId)
+        && incoming().submittedByUid == request.auth.uid
+        && incoming().adminDecision == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/cleanup_tasks/$(incoming().taskId))
+        && request.auth.uid in get(/databases/$(database)/documents/cleanup_tasks/$(incoming().taskId)).data.teamMemberUids;
+      allow update: if isVerifiedUser() && isValidId(evidenceId) && isValidCleanupEvidence(incoming(), evidenceId)
+        && incoming().id == existing().id
+        && incoming().taskId == existing().taskId
+        && incoming().reportId == existing().reportId
+        && incoming().teamId == existing().teamId
+        && incoming().submittedByUid == existing().submittedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().adminDecision == 'pending'
+            && existing().submittedByUid == request.auth.uid
+            && incoming().adminDecision == 'pending'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'aiVerificationStatus', 'aiVerificationSummary', 'aiObservedChanges',
+              'aiConcerns', 'aiConfidence', 'updatedAt'
+            ]))
+        );
+      allow delete: if isAdmin();
+    }
+
+    // 10. Notifications
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && (resource.data.recipientUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.recipientUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() && isValidId(notificationId) && isValidNotification(incoming(), notificationId)
+        && incoming().senderUid == request.auth.uid
+        && incoming().read == false
+        && incoming().createdAt == request.time;
+      allow update: if isSignedIn() && isValidId(notificationId) && isValidNotification(incoming(), notificationId)
+        && resource.data.recipientUid == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().recipientUid == existing().recipientUid
+        && incoming().senderUid == existing().senderUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if isAdmin() || (isSignedIn() && resource.data.recipientUid == request.auth.uid);
+    }
+
+    // 11. Activity Logs (Immutable)
+    match /activity_logs/{logId} {
+      allow get: if isValidId(logId) && (isAdmin() || (isSignedIn() && resource.data.actorUid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.actorUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(logId) && isValidActivityLog(incoming(), logId)
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

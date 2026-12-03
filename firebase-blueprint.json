@@ -1,0 +1,287 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Registered NALVORIQ AI user profile with server-enforced role.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "role": { "type": "string", "enum": ["resident", "team_member", "admin"] },
+        "teamId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "neighborhood": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "role", "createdAt", "updatedAt"]
+    },
+    "AdminGrant": {
+      "title": "AdminGrant",
+      "description": "Authoritative registry of administrator UIDs.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "grantedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedByUid", "createdAt"]
+    },
+    "SystemBootstrapLock": {
+      "title": "SystemBootstrapLock",
+      "description": "Immutable one-time lock ensuring initial admin bootstrap can execute only once.",
+      "type": "object",
+      "properties": {
+        "claimedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "claimedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["claimedByUid", "claimedAt"]
+    },
+    "MediaAsset": {
+      "title": "MediaAsset",
+      "description": "Cloudinary media asset record with strict ownership and metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "purpose": { "type": "string", "enum": ["report_photo", "voice_note", "evidence_before", "evidence_after"] },
+        "cloudinaryUrl": { "type": "string", "minLength": 10, "maxLength": 1000 },
+        "cloudinaryPublicId": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "resourceType": { "type": "string", "enum": ["image", "video", "raw"] },
+        "format": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "bytes": { "type": "number" },
+        "reportId": { "type": "string", "maxLength": 128 },
+        "taskId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "purpose", "cloudinaryUrl", "cloudinaryPublicId", "resourceType", "format", "bytes", "createdAt"]
+    },
+    "DrainReport": {
+      "title": "DrainReport",
+      "description": "Community-submitted drainage or urban flooding report with real coordinates and Cloudinary media.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "visibility": { "type": "string", "enum": ["civic_public"] },
+        "category": { "type": "string", "enum": ["Blocked drain", "Overflowing gutter", "Water accumulation", "Road flooding", "Drainage blockage", "Other drainage-related issue"] },
+        "description": { "type": "string", "minLength": 5, "maxLength": 2000 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "publicLat": { "type": "number" },
+        "publicLng": { "type": "number" },
+        "hideExactLocationPublicly": { "type": "boolean" },
+        "addressLabel": { "type": "string", "maxLength": 250 },
+        "locationSource": { "type": "string", "enum": ["gps", "map_pin"] },
+        "imageUrl": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "imagePublicId": { "type": "string", "maxLength": 300 },
+        "imageResourceType": { "type": "string", "enum": ["image", "video", "raw"] },
+        "voiceNoteUrl": { "type": "string", "maxLength": 1000 },
+        "voiceNotePublicId": { "type": "string", "maxLength": 300 },
+        "voiceNoteResourceType": { "type": "string", "enum": ["image", "video", "raw"] },
+        "status": { "type": "string", "enum": ["submitted", "ai_analyzed", "awaiting_review", "assignment_proposed", "assigned", "in_progress", "evidence_submitted", "under_review", "completed", "merged_duplicate", "rejected"] },
+        "priority": { "type": "string", "enum": ["Critical", "High", "Medium", "Low"] },
+        "priorityReason": { "type": "string", "maxLength": 600 },
+        "aiAnalysisId": { "type": "string", "maxLength": 128 },
+        "possibleDuplicateIds": { "type": "array" },
+        "duplicateOfId": { "type": "string", "maxLength": 128 },
+        "assignedTeamId": { "type": "string", "maxLength": 128 },
+        "assignedTaskId": { "type": "string", "maxLength": 128 },
+        "proposedTeamId": { "type": "string", "maxLength": 128 },
+        "proposedTeamReason": { "type": "string", "maxLength": 600 },
+        "rejectionReason": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "reporterId", "reporterName", "visibility", "category", "description", "lat", "lng", "locationSource", "imageUrl", "status", "priority", "createdAt", "updatedAt"]
+    },
+    "ReportAnalysis": {
+      "title": "ReportAnalysis",
+      "description": "Structured Gemini AI agent analysis separating observed evidence, reported claims, inferences, and unknowns.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reportId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "analyzerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "visibility": { "type": "string", "enum": ["civic_public"] },
+        "observedFromImage": { "type": "array" },
+        "reportedByUser": { "type": "array" },
+        "inferredDetails": { "type": "array" },
+        "unknownOrMissing": { "type": "array" },
+        "clarificationQuestions": { "type": "array" },
+        "issueType": { "type": "string", "maxLength": 100 },
+        "visibleDrainageCondition": { "type": "string", "maxLength": 400 },
+        "waterAccumulationLevel": { "type": "string", "enum": ["none", "minor", "moderate", "severe", "unclear"] },
+        "recommendedPriority": { "type": "string", "enum": ["Critical", "High", "Medium", "Low"] },
+        "priorityCriteria": { "type": "array" },
+        "confidenceScore": { "type": "number" },
+        "confidenceReasoning": { "type": "string", "maxLength": 600 },
+        "recommendedAction": { "type": "string", "maxLength": 400 },
+        "estimateDisclaimer": { "type": "string", "maxLength": 300 },
+        "duplicateCandidates": { "type": "array" },
+        "toolCallsExecuted": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "reportId", "analyzerUid", "visibility", "observedFromImage", "reportedByUser", "inferredDetails", "unknownOrMissing", "issueType", "waterAccumulationLevel", "recommendedPriority", "confidenceScore", "recommendedAction", "estimateDisclaimer", "createdAt"]
+    },
+    "CleanupTeam": {
+      "title": "CleanupTeam",
+      "description": "Registered municipal or community drainage cleanup team.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "contactName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "contactPhone": { "type": "string", "minLength": 5, "maxLength": 30 },
+        "contactEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "serviceArea": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "serviceLat": { "type": "number" },
+        "serviceLng": { "type": "number" },
+        "serviceRadiusKm": { "type": "number" },
+        "capabilities": { "type": "array" },
+        "availability": { "type": "string", "enum": ["available", "busy", "offline"] },
+        "verified": { "type": "boolean" },
+        "memberUids": { "type": "array" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "contactName", "contactPhone", "serviceArea", "serviceLat", "serviceLng", "serviceRadiusKm", "capabilities", "availability", "verified", "memberUids", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "CleanupTask": {
+      "title": "CleanupTask",
+      "description": "Admin-approved cleanup task assigned to a verified cleanup team.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reportId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teamId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teamName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "teamMemberUids": { "type": "array" },
+        "assignedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["assigned", "accepted", "rejected", "in_progress", "evidence_submitted", "under_review", "completed"] },
+        "priority": { "type": "string", "enum": ["Critical", "High", "Medium", "Low"] },
+        "aiRecommendationReason": { "type": "string", "maxLength": 600 },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "progressNotes": { "type": "string", "maxLength": 1000 },
+        "latestEvidenceId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "reportId", "teamId", "teamName", "teamMemberUids", "assignedByUid", "status", "priority", "createdAt", "updatedAt"]
+    },
+    "CleanupEvidence": {
+      "title": "CleanupEvidence",
+      "description": "Before-and-after photographic evidence and Gemini vision verification for a cleanup task.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "taskId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reportId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teamId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "submittedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "beforeImageUrl": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "beforeImagePublicId": { "type": "string", "maxLength": 300 },
+        "afterImageUrl": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "afterImagePublicId": { "type": "string", "maxLength": 300 },
+        "completionNotes": { "type": "string", "minLength": 3, "maxLength": 1500 },
+        "aiVerificationStatus": { "type": "string", "enum": ["pending", "improved", "uncertain", "insufficient"] },
+        "aiVerificationSummary": { "type": "string", "maxLength": 800 },
+        "aiObservedChanges": { "type": "array" },
+        "aiConcerns": { "type": "array" },
+        "aiConfidence": { "type": "number" },
+        "adminDecision": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "adminDecisionNotes": { "type": "string", "maxLength": 600 },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "taskId", "reportId", "teamId", "submittedByUid", "beforeImageUrl", "afterImageUrl", "completionNotes", "aiVerificationStatus", "adminDecision", "createdAt", "updatedAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "Database-backed operational notification for residents, teams, and administrators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "type": { "type": "string", "enum": ["report_submitted", "ai_analysis", "assignment", "task_update", "evidence_submitted", "review_decision"] },
+        "reportId": { "type": "string", "maxLength": 128 },
+        "taskId": { "type": "string", "maxLength": 128 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "recipientUid", "senderUid", "title", "message", "type", "read", "createdAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable audit log entry for report, assignment, verification, and administrative actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "actorRole": { "type": "string", "enum": ["resident", "team_member", "admin", "ai_agent"] },
+        "action": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "entityType": { "type": "string", "enum": ["report", "analysis", "team", "task", "evidence", "user", "media"] },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "details": { "type": "string", "minLength": 1, "maxLength": 800 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorUid", "actorName", "actorRole", "action", "entityType", "entityId", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles containing PII and role assignments."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminGrant" },
+      "description": "Authoritative administrator membership documents."
+    },
+    "/system/admin_bootstrap": {
+      "schema": { "$ref": "#/entities/SystemBootstrapLock" },
+      "description": "One-time immutable lock for initial administrator setup."
+    },
+    "/media_assets/{assetId}": {
+      "schema": { "$ref": "#/entities/MediaAsset" },
+      "description": "Cloudinary uploaded media records with ownership metadata."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/DrainReport" },
+      "description": "Submitted drainage and flood-risk reports."
+    },
+    "/report_analyses/{analysisId}": {
+      "schema": { "$ref": "#/entities/ReportAnalysis" },
+      "description": "Structured Gemini AI agent analyses for submitted reports."
+    },
+    "/cleanup_teams/{teamId}": {
+      "schema": { "$ref": "#/entities/CleanupTeam" },
+      "description": "Registered cleanup teams, service areas, capabilities, and member UIDs."
+    },
+    "/cleanup_tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/CleanupTask" },
+      "description": "Cleanup tasks assigned to verified teams."
+    },
+    "/cleanup_evidence/{evidenceId}": {
+      "schema": { "$ref": "#/entities/CleanupEvidence" },
+      "description": "Before-and-after cleanup evidence and AI verification results."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "Per-user operational notifications."
+    },
+    "/activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Immutable audit trail of system and user actions."
+    }
+  }
+}
