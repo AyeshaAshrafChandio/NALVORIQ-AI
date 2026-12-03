@@ -12,7 +12,7 @@ NALVORIQ AI is a full-stack, agentic civic-tech platform built for **DevFest Pak
 - **Backend:** Node.js, Express, TypeScript (`server.ts`, `server/agent.ts`, `server/uploads.ts`, `server/cloudinary.ts`, `server/authRoutes.ts`)
 - **Database & Auth:** Cloud Firestore (`firebase-applet-config.json`), Firebase Authentication (Google Sign-In + Email/Password + Password Reset), and hardened Firestore Security Rules (`firestore.rules`)
 - **Media Storage (Zero Paid Firebase Storage):** Authenticated SHA-1 signed uploads to **Cloudinary Free Plan** (`/api/uploads/image`, `/api/uploads/audio`, `DELETE /api/uploads/:assetId`) with magic-byte validation, size caps, and ownership tracking in Firestore `/media_assets/{assetId}`. No local disk storage or silent fallback.
-- **AI Agent:** `@google/genai` (`gemini-4-hydrogen`) executing real backend tools (`analyze_drain_image`, `extract_report_details`, `find_duplicate_reports`, `assess_urgency`, `get_report_details`, `get_available_teams`, `recommend_cleanup_team`, `create_cleanup_task`, `verify_cleanup_evidence`, `update_report_status`, `get_report_history`) with auditable execution traces.
+- **AI Agent:** `@google/genai` (`gemini-4-hydrogen`) executing real backend tools (`analyze_drain_image`, `extract_report_details`, `find_duplicate_reports`, `assess_urgency`, `get_report_details`, `get_available_teams`, `recommend_team_assignment`, `create_cleanup_task`, `verify_cleanup_evidence`, `update_report_status`, `get_report_history`) with auditable execution traces.
 
 ---
 
@@ -81,7 +81,7 @@ gcloud auth login
 gcloud config set project YOUR_GCP_PROJECT_ID
 gcloud services enable run.googleapis.com cloudbuild.googleapis.com generativelanguage.googleapis.com
 
-gcloud run deploy naliwatch-ai \
+gcloud run deploy nalvoriq-ai \
   --source . \
   --region asia-south1 \
   --allow-unauthenticated \

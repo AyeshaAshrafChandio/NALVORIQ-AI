@@ -9,7 +9,7 @@ import {
   type ReportCategory,
   type ReportStatus,
   type TeamAvailability,
-} from './types';
+} from './types.ts';
 
 export const ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 

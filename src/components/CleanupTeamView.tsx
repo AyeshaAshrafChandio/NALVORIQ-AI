@@ -10,7 +10,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { uploadMediaFile } from '../lib/firebase';
+import { readApiJson } from '../lib/apiClient';
+import { uploadMediaFile, type UploadedMediaResult } from '../lib/firebase';
 import {
   updateCleanupTaskProgress,
   updateTeamByAdminOrMember,
@@ -49,6 +50,12 @@ export function CleanupTeamView({
   const [progressNotes, setProgressNotes] = useState<Record<string, string>>({});
   const [beforeFiles, setBeforeFiles] = useState<Record<string, File | null>>({});
   const [afterFiles, setAfterFiles] = useState<Record<string, File | null>>({});
+  const [uploadedBeforeMap, setUploadedBeforeMap] = useState<
+    Record<string, { file: File; result: UploadedMediaResult }>
+  >({});
+  const [uploadedAfterMap, setUploadedAfterMap] = useState<
+    Record<string, { file: File; result: UploadedMediaResult }>
+  >({});
   const [completionNotes, setCompletionNotes] = useState<Record<string, string>>({});
 
   const reportsById = new Map(reports.map((r) => [r.id, r]));
@@ -125,9 +132,24 @@ export function CleanupTeamView({
 
     setBusyId(task.id);
     try {
+      const cachedBefore =
+        uploadedBeforeMap[task.id]?.file === beforeFile ? uploadedBeforeMap[task.id].result : null;
+      const cachedAfter =
+        uploadedAfterMap[task.id]?.file === afterFile ? uploadedAfterMap[task.id].result : null;
+
       const [beforeUpload, afterUpload] = await Promise.all([
-        uploadMediaFile(beforeFile, 'image', idToken, 'evidence_before'),
-        uploadMediaFile(afterFile, 'image', idToken, 'evidence_after'),
+        cachedBefore
+          ? Promise.resolve(cachedBefore)
+          : uploadMediaFile(beforeFile, 'image', idToken, 'evidence_before').then((res) => {
+              setUploadedBeforeMap((p) => ({ ...p, [task.id]: { file: beforeFile, result: res } }));
+              return res;
+            }),
+        cachedAfter
+          ? Promise.resolve(cachedAfter)
+          : uploadMediaFile(afterFile, 'image', idToken, 'evidence_after').then((res) => {
+              setUploadedAfterMap((p) => ({ ...p, [task.id]: { file: afterFile, result: res } }));
+              return res;
+            }),
       ]);
 
       const resp = await fetch('/api/agent/verify-evidence', {
@@ -145,13 +167,27 @@ export function CleanupTeamView({
           completionNotes: notes,
         }),
       });
-      const data = (await resp.json()) as {
+      const data = await readApiJson<{
         evidence?: CleanupEvidence;
         error?: string;
-      };
-      if (!resp.ok || !data.evidence) {
+      }>(resp);
+      if (!data.evidence) {
         throw new Error(data.error || 'AI evidence verification failed.');
       }
+
+      setBeforeFiles((p) => ({ ...p, [task.id]: null }));
+      setAfterFiles((p) => ({ ...p, [task.id]: null }));
+      setUploadedBeforeMap((p) => {
+        const next = { ...p };
+        delete next[task.id];
+        return next;
+      });
+      setUploadedAfterMap((p) => {
+        const next = { ...p };
+        delete next[task.id];
+        return next;
+      });
+      setCompletionNotes((p) => ({ ...p, [task.id]: '' }));
 
       setSuccessMsg(
         `Evidence submitted & verified (${data.evidence.aiVerificationStatus}). Sent to Administrator for final completion review.`

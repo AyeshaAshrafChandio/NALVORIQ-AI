@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, KeyRound, Loader2, LogOut, ShieldCheck, UserCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { readApiJson } from '../lib/apiClient';
 import { updateUserProfileDetails } from '../lib/firestoreService';
 
 interface BootstrapStatus {
@@ -31,10 +32,8 @@ export function ProfileView() {
     fetch('/api/auth/bootstrap-status', {
       headers: { Authorization: `Bearer ${idToken}` },
     })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: BootstrapStatus | null) => {
-        if (data) setBootstrapStatus(data);
-      })
+      .then((r) => readApiJson<BootstrapStatus>(r))
+      .then((data) => setBootstrapStatus(data))
       .catch(() => null);
   }, [idToken, profile]);
 
@@ -84,8 +83,8 @@ export function ProfileView() {
           setupSecret: setupSecret.trim() || undefined,
         }),
       });
-      const data = (await resp.json()) as { claimed?: boolean; error?: string };
-      if (!resp.ok || !data.claimed) {
+      const data = await readApiJson<{ claimed?: boolean; error?: string }>(resp);
+      if (!data.claimed) {
         throw new Error(data.error || 'Failed to claim administrator bootstrap.');
       }
       await refreshProfile();

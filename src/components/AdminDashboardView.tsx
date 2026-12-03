@@ -10,6 +10,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { readApiJson } from '../lib/apiClient';
 import {
   assignUserRoleByAdmin,
   createCleanupTeamRecord,
@@ -144,11 +145,11 @@ export function AdminDashboardView({
         },
         body: JSON.stringify({ reportId }),
       });
-      const data = (await resp.json()) as {
+      const data = await readApiJson<{
         recommendation?: TeamRecommendationResponse;
         error?: string;
-      };
-      if (!resp.ok || !data.recommendation) {
+      }>(resp);
+      if (!data.recommendation) {
         throw new Error(data.error || 'Failed to recommend team.');
       }
       setRecommendations((p) => ({ ...p, [reportId]: data.recommendation! }));
@@ -192,8 +193,8 @@ export function AdminDashboardView({
           aiRecommendationReason: recReason.slice(0, 600),
         }),
       });
-      const data = (await resp.json()) as { taskId?: string; teamName?: string; error?: string };
-      if (!resp.ok || !data.taskId) {
+      const data = await readApiJson<{ taskId?: string; teamName?: string; error?: string }>(resp);
+      if (!data.taskId) {
         throw new Error(data.error || 'Assignment failed.');
       }
       setSuccessMsg(`Approved assignment: Created task ${data.taskId} for ${data.teamName}.`);
@@ -230,10 +231,7 @@ export function AdminDashboardView({
           reason,
         }),
       });
-      const data = (await resp.json()) as { status?: string; error?: string };
-      if (!resp.ok) {
-        throw new Error(data.error || 'Failed to record rejection.');
-      }
+      await readApiJson<{ status?: string; error?: string }>(resp);
       setSuccessMsg(
         action === 'reject_report'
           ? `Report ${report.id} marked rejected.`

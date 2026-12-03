@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -529,35 +530,31 @@ export async function updateCleanupTaskProgress(params: {
     }
     batch.update(doc(db, 'cleanup_tasks', task.id), taskUpdate);
 
-    // Sync report status accordingly
-    const mappedReportStatus =
-      newStatus === 'rejected'
-        ? 'awaiting_review'
-        : newStatus === 'accepted'
-        ? 'assigned'
-        : newStatus === 'in_progress'
-        ? 'in_progress'
-        : task.status;
-
-    if (newStatus === 'rejected' || newStatus === 'in_progress' || newStatus === 'accepted') {
+    // Sync report status accordingly (report is already 'assigned' when task is 'accepted')
+    if (newStatus === 'rejected' || newStatus === 'in_progress') {
+      const mappedReportStatus = newStatus === 'rejected' ? 'awaiting_review' : 'in_progress';
       batch.update(doc(db, 'reports', task.reportId), {
         status: mappedReportStatus,
         updatedAt: serverTimestamp(),
       });
     }
 
+    const detailText =
+      (rejectionReason ||
+        progressNotes ||
+        `Team ${task.teamName} updated task ${task.id} to ${newStatus}.`)
+        .trim()
+        .slice(0, 780) || `Task ${task.id} marked ${newStatus}.`;
+
     batch.set(doc(db, 'activity_logs', logId), {
       id: logId,
       actorUid: actor.uid,
-      actorName: actor.name,
+      actorName: actor.name.trim().slice(0, 100) || 'Team Member',
       actorRole: actor.role,
       action: `Task marked ${newStatus}`,
       entityType: 'task',
       entityId: task.id,
-      details:
-        rejectionReason ||
-        progressNotes ||
-        `Team ${task.teamName} updated task ${task.id} to ${newStatus}.`,
+      details: detailText,
       createdAt: serverTimestamp(),
     });
 
@@ -565,8 +562,8 @@ export async function updateCleanupTaskProgress(params: {
       id: notifId,
       recipientUid: reportReporterId,
       senderUid: actor.uid,
-      title: `Cleanup update: ${newStatus.replace('_', ' ')}`,
-      message: `Team "${task.teamName}" updated task for report ${task.reportId} to ${newStatus.replace('_', ' ')}.`,
+      title: `Cleanup update: ${newStatus.replace('_', ' ')}`.slice(0, 140),
+      message: `Team "${task.teamName}" updated task for report ${task.reportId} to ${newStatus.replace('_', ' ')}.`.slice(0, 580),
       type: 'task_update',
       reportId: task.reportId,
       taskId: task.id,
@@ -647,12 +644,16 @@ export async function decideCleanupEvidenceByAdmin(params: {
     batch.set(doc(db, 'activity_logs', logId), {
       id: logId,
       actorUid: admin.uid,
-      actorName: admin.name,
+      actorName: admin.name.trim().slice(0, 100) || 'Admin',
       actorRole: 'admin',
       action: `Evidence ${decision}`,
       entityType: 'evidence',
       entityId: evidence.id,
-      details: notes.trim() || `Administrator ${decision} completion evidence for ${evidence.reportId}.`,
+      details:
+        (notes.trim() || `Administrator ${decision} completion evidence for ${evidence.reportId}.`).slice(
+          0,
+          780
+        ),
       createdAt: serverTimestamp(),
     });
 
@@ -661,7 +662,7 @@ export async function decideCleanupEvidenceByAdmin(params: {
       recipientUid: evidence.submittedByUid,
       senderUid: admin.uid,
       title: `Evidence ${decision} by Administrator`,
-      message: `Your submission for task ${evidence.taskId} was ${decision}. ${notes}`,
+      message: `Your submission for task ${evidence.taskId} was ${decision}. ${notes}`.slice(0, 580),
       type: 'review_decision',
       reportId: evidence.reportId,
       taskId: evidence.taskId,
@@ -678,10 +679,11 @@ export async function decideCleanupEvidenceByAdmin(params: {
           decision === 'approved'
             ? `Drainage issue ${evidence.reportId} resolved`
             : `Cleanup follow-up requested for ${evidence.reportId}`,
-        message:
+        message: (
           decision === 'approved'
             ? 'Before-and-after verification has been approved and cleanup is complete.'
-            : `Administrator requested additional cleanup work: ${notes}`,
+            : `Administrator requested additional cleanup work: ${notes}`
+        ).slice(0, 580),
         type: 'review_decision',
         reportId: evidence.reportId,
         taskId: evidence.taskId,
@@ -751,6 +753,8 @@ export async function assignUserRoleByAdmin(params: {
     };
     if (newRole === 'team_member' && teamId) {
       updateFields.teamId = teamId;
+    } else if (targetUser.teamId) {
+      updateFields.teamId = deleteField();
     }
     batch.update(doc(db, 'users', targetUser.uid), updateFields);
 
@@ -761,6 +765,19 @@ export async function assignUserRoleByAdmin(params: {
         grantedByUid: admin.uid,
         createdAt: serverTimestamp(),
       });
+    }
+
+    if (targetUser.teamId && (newRole !== 'team_member' || (teamId && teamId !== targetUser.teamId))) {
+      const oldTeamSnap = await getDoc(doc(db, 'cleanup_teams', targetUser.teamId));
+      if (oldTeamSnap.exists()) {
+        const oldMembers = (oldTeamSnap.data().memberUids as string[]) || [];
+        if (oldMembers.includes(targetUser.uid)) {
+          batch.update(doc(db, 'cleanup_teams', targetUser.teamId), {
+            memberUids: oldMembers.filter((uid) => uid !== targetUser.uid),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
     }
 
     if (newRole === 'team_member' && teamId) {
@@ -779,12 +796,12 @@ export async function assignUserRoleByAdmin(params: {
     batch.set(doc(db, 'activity_logs', logId), {
       id: logId,
       actorUid: admin.uid,
-      actorName: admin.name,
+      actorName: admin.name.trim().slice(0, 100) || 'Admin',
       actorRole: 'admin',
       action: `Updated user role to ${newRole}`,
       entityType: 'user',
       entityId: targetUser.uid,
-      details: `Set ${targetUser.email} role to ${newRole}${teamId ? ` (Team ${teamId})` : ''}.`,
+      details: `Set ${targetUser.email} role to ${newRole}${teamId ? ` (Team ${teamId})` : ''}.`.slice(0, 780),
       createdAt: serverTimestamp(),
     });
 

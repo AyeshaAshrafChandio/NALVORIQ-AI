@@ -1,4 +1,4 @@
-import type { CleanupTeam, DrainReport, DuplicateCandidate, ReportCategory } from './types';
+import type { CleanupTeam, DrainReport, DuplicateCandidate, ReportCategory } from './types.ts';
 
 const EARTH_RADIUS_KM = 6371;
 

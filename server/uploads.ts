@@ -93,7 +93,7 @@ export function createUploadRouter() {
     async (req: AuthenticatedRequest, res) => {
       try {
         if (!isCloudinaryConfigured()) {
-          res.status(503).json({
+          res.status(424).json({
             error:
               'Cloudinary Free Plan upload is not configured. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET.',
           });
@@ -214,7 +214,7 @@ export function createUploadRouter() {
     async (req: AuthenticatedRequest, res) => {
       try {
         if (!isCloudinaryConfigured()) {
-          res.status(503).json({
+          res.status(424).json({
             error:
               'Cloudinary Free Plan upload is not configured. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET.',
           });

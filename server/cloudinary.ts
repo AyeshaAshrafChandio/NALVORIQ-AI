@@ -36,7 +36,7 @@ export async function uploadToCloudinary(params: {
       new Error(
         'Cloudinary is not configured on the server. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET.'
       ),
-      { statusCode: 503 }
+      { statusCode: 424 }
     );
   }
 
@@ -77,7 +77,7 @@ export async function uploadToCloudinary(params: {
 
   if (!resp.ok || !data.secure_url || !data.public_id) {
     const errMessage = data.error?.message || `Cloudinary upload failed (${resp.status}).`;
-    throw Object.assign(new Error(errMessage), { statusCode: 502 });
+    throw Object.assign(new Error(errMessage), { statusCode: 424 });
   }
 
   return {
@@ -95,7 +95,7 @@ export async function destroyCloudinaryAsset(params: {
 }): Promise<void> {
   if (!isCloudinaryConfigured()) {
     throw Object.assign(new Error('Cloudinary is not configured on the server.'), {
-      statusCode: 503,
+      statusCode: 424,
     });
   }
 
@@ -124,7 +124,7 @@ export async function destroyCloudinaryAsset(params: {
     const bodyText = await resp.text();
     throw Object.assign(
       new Error(`Cloudinary delete failed (${resp.status}): ${bodyText}`),
-      { statusCode: 502 }
+      { statusCode: 424 }
     );
   }
 }

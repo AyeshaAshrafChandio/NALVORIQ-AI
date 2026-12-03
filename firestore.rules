@@ -421,7 +421,7 @@ service cloud.firestore {
           // Assigned team member advances task-linked report status
           (('assignedTaskId' in existing())
             && request.auth.uid in get(/databases/$(database)/documents/cleanup_tasks/$(existing().assignedTaskId)).data.teamMemberUids
-            && incoming().status in ['in_progress', 'evidence_submitted', 'under_review', 'awaiting_review']
+            && incoming().status in ['assigned', 'in_progress', 'evidence_submitted', 'under_review', 'awaiting_review']
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
         );
       allow delete: if isAdmin();

@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { createAgentRouter } from './server/agent.ts';
+import { apiErrorHandler } from './server/apiErrors.ts';
 import { createAuthRouter } from './server/authRoutes.ts';
 import {
   firebaseConfig,
@@ -31,6 +32,7 @@ async function startServer() {
     max: 120,
     standardHeaders: true,
     legacyHeaders: false,
+    message: { error: 'Too many requests. Please wait a moment and try again.' },
   });
 
   const agentLimiter = rateLimit({
@@ -61,6 +63,7 @@ async function startServer() {
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
+  app.use('/api', apiErrorHandler);
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');

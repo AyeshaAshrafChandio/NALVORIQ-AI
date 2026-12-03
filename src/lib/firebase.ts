@@ -2,6 +2,7 @@ import { initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { readApiJson } from './apiClient';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -114,10 +115,8 @@ export async function uploadMediaFile(
     }),
   });
 
-  const data = (await resp.json().catch(() => ({}))) as Partial<UploadedMediaResult> & {
-    error?: string;
-  };
-  if (!resp.ok || !data.url || !data.publicId || !data.assetId) {
+  const data = await readApiJson<Partial<UploadedMediaResult> & { error?: string }>(resp);
+  if (!data.url || !data.publicId || !data.assetId) {
     throw new Error(data.error || 'Cloudinary media upload failed.');
   }
 

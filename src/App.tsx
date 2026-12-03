@@ -21,6 +21,7 @@ import { ReportDetailModal } from './components/ReportDetailModal';
 import { ReportsExplorerView } from './components/ReportsExplorerView';
 import { ReportSubmissionView } from './components/ReportSubmissionView';
 import { useAuth } from './context/AuthContext';
+import { readApiJson } from './lib/apiClient';
 import {
   subscribeActivityLogs,
   subscribeCleanupEvidence,
@@ -76,8 +77,8 @@ export default function App() {
   // Check backend configuration health
   useEffect(() => {
     fetch('/api/health')
-      .then((r) => r.json())
-      .then((d: HealthStatus) => setHealth(d))
+      .then((r) => readApiJson<HealthStatus>(r))
+      .then((d) => setHealth(d))
       .catch(() => null);
   }, []);
 

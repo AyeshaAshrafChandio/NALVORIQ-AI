@@ -7,19 +7,26 @@ import {
   Crosshair,
   Loader2,
   Mic,
+  RefreshCw,
   Send,
   Shield,
   Square,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { readApiJson } from '../lib/apiClient';
 import { uploadMediaFile, type UploadedMediaResult } from '../lib/firebase';
-import { createDrainReportRecord } from '../lib/firestoreService';
+import {
+  createDrainReportRecord,
+  updateReportDetailsByResident,
+} from '../lib/firestoreService';
 import {
   REPORT_CATEGORIES,
   type ReportAnalysis,
   type ReportCategory,
 } from '../shared/types';
+import { resolveSubmitAction } from '../shared/submissionGuard';
 import { validateDrainReportInput } from '../shared/validation';
 import { LeafletMap } from './LeafletMap';
 import { PriorityText } from './StatusMeta';
@@ -52,6 +59,8 @@ export function ReportSubmissionView({
   const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
   const [uploadedImage, setUploadedImage] = useState<UploadedMediaResult | null>(null);
   const [uploadingImage, setUploadingImage] = useState(false);
+  const [imageUploadError, setImageUploadError] = useState<string | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Voice note state machine
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>('idle');
@@ -62,13 +71,16 @@ export function ReportSubmissionView({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<number | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const lastAudioBlobRef = useRef<Blob | null>(null);
 
   // AI Agent & Submit state
   const [analyzing, setAnalyzing] = useState(false);
   const [previewAnalysis, setPreviewAnalysis] = useState<ReportAnalysis | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [savedReportId, setSavedReportId] = useState<string | null>(null);
   const [submittedId, setSubmittedId] = useState<string | null>(null);
+  const submitInFlightRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -106,6 +118,14 @@ export function ReportSubmissionView({
     );
   };
 
+  const cleanupDraftAsset = async (assetId?: string) => {
+    if (!assetId || !idToken) return;
+    await fetch(`/api/uploads/${encodeURIComponent(assetId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` },
+    }).catch(() => {});
+  };
+
   const handleImageChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -117,11 +137,29 @@ export function ReportSubmissionView({
       setErrorMsg('Photo must be 5 MB or smaller.');
       return;
     }
+    if (uploadedImage?.assetId) {
+      void cleanupDraftAsset(uploadedImage.assetId);
+    }
     setErrorMsg(null);
+    setImageUploadError(null);
     setImageFile(file);
     setUploadedImage(null);
     setPreviewAnalysis(null);
     setImagePreviewUrl(URL.createObjectURL(file));
+  };
+
+  const handleRemoveImage = () => {
+    if (uploadedImage?.assetId) {
+      void cleanupDraftAsset(uploadedImage.assetId);
+    }
+    setImageFile(null);
+    setImagePreviewUrl(null);
+    setUploadedImage(null);
+    setImageUploadError(null);
+    setPreviewAnalysis(null);
+    if (photoInputRef.current) {
+      photoInputRef.current.value = '';
+    }
   };
 
   const ensureUploadedImage = async (): Promise<UploadedMediaResult> => {
@@ -129,10 +167,15 @@ export function ReportSubmissionView({
     if (!imageFile) throw new Error('Please upload a drainage photograph first.');
     if (!idToken) throw new Error('Sign in required to upload media.');
     setUploadingImage(true);
+    setImageUploadError(null);
     try {
       const result = await uploadMediaFile(imageFile, 'image', idToken, 'report_photo');
       setUploadedImage(result);
       return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Cloudinary photo upload failed.';
+      setImageUploadError(msg);
+      throw err;
     } finally {
       setUploadingImage(false);
     }
@@ -169,10 +212,12 @@ export function ReportSubmissionView({
           return;
         }
 
+        lastAudioBlobRef.current = blob;
         setVoiceStatus('uploading');
         try {
           const uploaded = await uploadMediaFile(blob, 'audio', idToken, 'voice_note');
           setUploadedAudio(uploaded);
+          lastAudioBlobRef.current = null;
           setVoiceStatus('ready');
         } catch (err) {
           setVoiceStatus('error');
@@ -204,11 +249,29 @@ export function ReportSubmissionView({
   const handleAudioUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !idToken) return;
+    lastAudioBlobRef.current = file;
     setVoiceError(null);
     setVoiceStatus('uploading');
     try {
       const uploaded = await uploadMediaFile(file, 'audio', idToken, 'voice_note');
       setUploadedAudio(uploaded);
+      lastAudioBlobRef.current = null;
+      setVoiceStatus('ready');
+    } catch (err) {
+      setVoiceStatus('error');
+      setVoiceError(err instanceof Error ? err.message : 'Audio upload to Cloudinary failed.');
+    }
+  };
+
+  const handleRetryAudioUpload = async () => {
+    const blob = lastAudioBlobRef.current;
+    if (!blob || !idToken) return;
+    setVoiceError(null);
+    setVoiceStatus('uploading');
+    try {
+      const uploaded = await uploadMediaFile(blob, 'audio', idToken, 'voice_note');
+      setUploadedAudio(uploaded);
+      lastAudioBlobRef.current = null;
       setVoiceStatus('ready');
     } catch (err) {
       setVoiceStatus('error');
@@ -229,8 +292,7 @@ export function ReportSubmissionView({
         },
         body: JSON.stringify({ audioUrl: uploadedAudio.url }),
       });
-      const data = (await resp.json()) as { transcript?: string; error?: string };
-      if (!resp.ok) throw new Error(data.error || 'Voice transcription failed.');
+      const data = await readApiJson<{ transcript?: string; error?: string }>(resp);
       if (data.transcript) {
         setDescription((prev) =>
           prev.trim() ? `${prev.trim()}\n${data.transcript}` : data.transcript!
@@ -282,8 +344,8 @@ export function ReportSubmissionView({
           persist: false,
         }),
       });
-      const data = (await resp.json()) as { analysis?: ReportAnalysis; error?: string };
-      if (!resp.ok || !data.analysis) {
+      const data = await readApiJson<{ analysis?: ReportAnalysis; error?: string }>(resp);
+      if (!data.analysis) {
         throw new Error(data.error || 'AI Agent failed to analyze report.');
       }
       setPreviewAnalysis(data.analysis);
@@ -294,8 +356,34 @@ export function ReportSubmissionView({
     }
   };
 
-  const handleSubmitReport = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const resetForm = () => {
+    setSubmittedId(null);
+    setSavedReportId(null);
+    setErrorMsg(null);
+    setDescription('');
+    setAddressLabel('');
+    setImageFile(null);
+    setImagePreviewUrl(null);
+    setUploadedImage(null);
+    setImageUploadError(null);
+    setUploadedAudio(null);
+    setVoiceStatus('idle');
+    setVoiceError(null);
+    setPreviewAnalysis(null);
+    setPosition(null);
+    setLocationSource(null);
+    if (photoInputRef.current) {
+      photoInputRef.current.value = '';
+    }
+  };
+
+  const runReportSubmission = async () => {
+    const action = resolveSubmitAction({
+      inFlight: submitInFlightRef.current,
+      savedReportId,
+    });
+    if (action === 'ignore_in_flight') return;
+
     setErrorMsg(null);
 
     if (!user || !profile || !idToken) {
@@ -325,25 +413,40 @@ export function ReportSubmissionView({
       return;
     }
 
+    submitInFlightRef.current = true;
     setSubmitting(true);
+    let activeReportId = savedReportId;
     try {
-      const reportId = await createDrainReportRecord({
-        reporterId: user.uid,
-        reporterName: profile.displayName,
-        category,
-        description: description.trim(),
-        lat: position!.lat,
-        lng: position!.lng,
-        hideExactLocationPublicly,
-        addressLabel: addressLabel.trim() || undefined,
-        locationSource: locationSource!,
-        imageUrl: img.url,
-        imagePublicId: img.publicId,
-        imageResourceType: img.resourceType,
-        voiceNoteUrl: uploadedAudio?.url,
-        voiceNotePublicId: uploadedAudio?.publicId,
-        voiceNoteResourceType: uploadedAudio?.resourceType,
-      });
+      if (action === 'create_new_report') {
+        activeReportId = await createDrainReportRecord({
+          reporterId: user.uid,
+          reporterName: profile.displayName,
+          category,
+          description: description.trim(),
+          lat: position!.lat,
+          lng: position!.lng,
+          hideExactLocationPublicly,
+          addressLabel: addressLabel.trim() || undefined,
+          locationSource: locationSource!,
+          imageUrl: img.url,
+          imagePublicId: img.publicId,
+          imageResourceType: img.resourceType,
+          voiceNoteUrl: uploadedAudio?.url,
+          voiceNotePublicId: uploadedAudio?.publicId,
+          voiceNoteResourceType: uploadedAudio?.resourceType,
+        });
+        setSavedReportId(activeReportId);
+      } else if (activeReportId) {
+        await updateReportDetailsByResident(
+          activeReportId,
+          description.trim(),
+          addressLabel.trim() || undefined
+        );
+      }
+
+      if (!activeReportId) {
+        throw new Error('Failed to create or locate saved report ID.');
+      }
 
       // Persist AI agent analysis via backend tool loop
       const resp = await fetch('/api/agent/analyze-report', {
@@ -353,7 +456,7 @@ export function ReportSubmissionView({
           Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
-          reportId,
+          reportId: activeReportId,
           category,
           description: description.trim(),
           lat: position!.lat,
@@ -364,24 +467,32 @@ export function ReportSubmissionView({
           persist: true,
         }),
       });
-      if (!resp.ok) {
-        const errData = (await resp.json()) as { error?: string };
-        setSubmittedId(reportId);
-        setErrorMsg(
-          `Report ${reportId} saved to database, but AI agent analysis encountered an error: ${
-            errData.error || 'Service unavailable'
-          }`
-        );
-        return;
+      const data = await readApiJson<{ analysis?: ReportAnalysis; error?: string }>(resp);
+      if (!data.analysis) {
+        throw new Error(data.error || 'AI agent analysis did not return a structured result.');
       }
 
-      setSubmittedId(reportId);
-      onReportSubmitted(reportId);
+      setSavedReportId(null);
+      setSubmittedId(activeReportId);
+      onReportSubmitted(activeReportId);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Submission failed.');
+      const msg = err instanceof Error ? err.message : 'Submission failed.';
+      if (activeReportId) {
+        setErrorMsg(
+          `Report ${activeReportId} is saved in Firestore (retrying will NOT create a duplicate), but AI agent analysis failed: ${msg}`
+        );
+      } else {
+        setErrorMsg(msg);
+      }
     } finally {
+      submitInFlightRef.current = false;
       setSubmitting(false);
     }
+  };
+
+  const handleSubmitReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runReportSubmission();
   };
 
   if (submittedId && !errorMsg) {
@@ -398,20 +509,7 @@ export function ReportSubmissionView({
         <div className="pt-2">
           <button
             type="button"
-            onClick={() => {
-              setSubmittedId(null);
-              setDescription('');
-              setAddressLabel('');
-              setImageFile(null);
-              setImagePreviewUrl(null);
-              setUploadedImage(null);
-              setUploadedAudio(null);
-              setVoiceStatus('idle');
-              setVoiceError(null);
-              setPreviewAnalysis(null);
-              setPosition(null);
-              setLocationSource(null);
-            }}
+            onClick={resetForm}
             className="px-4 py-2 text-sm font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
           >
             Submit Another Report
@@ -430,6 +528,51 @@ export function ReportSubmissionView({
           via Cloudinary and analyzed by our tool-using Gemini agent.
         </p>
       </div>
+
+      {savedReportId && (
+        <div
+          role="status"
+          className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-semibold">
+              Report saved to Firestore (<span className="font-mono">{savedReportId}</span>)
+            </p>
+            <span className="font-mono text-amber-800">Duplicate-safe retry active</span>
+          </div>
+          <p className="text-amber-900">
+            Your photograph and report record are persisted. Retrying below runs AI analysis on{' '}
+            <span className="font-mono">{savedReportId}</span> without creating a duplicate report.
+          </p>
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void runReportSubmission()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg disabled:opacity-50"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              {submitting ? 'Retrying AI Analysis...' : 'Retry AI Analysis'}
+            </button>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => onReportSubmitted(savedReportId)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg"
+            >
+              View Saved Report in My Reports
+            </button>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={resetForm}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-slate-700 hover:bg-amber-100 rounded-lg"
+            >
+              Start New Report
+            </button>
+          </div>
+        </div>
+      )}
 
       {errorMsg && (
         <div
@@ -450,9 +593,10 @@ export function ReportSubmissionView({
             </label>
             <select
               id="report-category"
+              disabled={Boolean(savedReportId)}
               value={category}
               onChange={(e) => setCategory(e.target.value as ReportCategory)}
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-teal-600 disabled:bg-slate-100"
             >
               {REPORT_CATEGORIES.map((cat) => (
                 <option key={cat} value={cat}>
@@ -467,18 +611,47 @@ export function ReportSubmissionView({
               Drainage Photograph (Required, JPEG/PNG/WebP up to 5 MB)
             </label>
             <div className="border border-dashed border-slate-300 rounded-lg p-4 bg-slate-50">
-              <input
-                id="report-photo"
-                type="file"
-                accept="image/jpeg,image/png,image/webp"
-                onChange={handleImageChange}
-                className="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-teal-700 file:text-white hover:file:bg-teal-800"
-              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <input
+                  ref={photoInputRef}
+                  id="report-photo"
+                  type="file"
+                  disabled={Boolean(savedReportId)}
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={handleImageChange}
+                  className="block flex-1 text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-teal-700 file:text-white hover:file:bg-teal-800 disabled:opacity-50"
+                />
+                {imagePreviewUrl && !savedReportId && (
+                  <button
+                    type="button"
+                    disabled={uploadingImage}
+                    onClick={handleRemoveImage}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-red-700 hover:bg-red-50 rounded-md"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Remove
+                  </button>
+                )}
+              </div>
               {uploadingImage && (
                 <p className="mt-2 text-xs text-teal-800 inline-flex items-center gap-1.5">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   Uploading photograph to Cloudinary...
                 </p>
+              )}
+              {imageUploadError && imageFile && !uploadedImage && (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 p-2 rounded bg-red-50 border border-red-200 text-xs text-red-700">
+                  <span>{imageUploadError}</span>
+                  <button
+                    type="button"
+                    disabled={uploadingImage}
+                    onClick={() => void ensureUploadedImage().catch(() => {})}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-semibold text-red-800 bg-white border border-red-300 rounded hover:bg-red-100"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Retry Upload
+                  </button>
+                </div>
               )}
               {imagePreviewUrl ? (
                 <img
@@ -591,9 +764,19 @@ export function ReportSubmissionView({
             </div>
 
             {voiceError && (
-              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2">
-                {voiceError}
-              </p>
+              <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2 flex flex-wrap items-center justify-between gap-2">
+                <span>{voiceError}</span>
+                {lastAudioBlobRef.current && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRetryAudioUpload()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-semibold text-red-800 bg-white border border-red-300 rounded hover:bg-red-100"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Retry Audio Upload
+                  </button>
+                )}
+              </div>
             )}
 
             {uploadedAudio?.url && (
@@ -709,7 +892,13 @@ export function ReportSubmissionView({
                 ) : (
                   <Send className="w-4 h-4" />
                 )}
-                {submitting ? 'Submitting & Analyzing...' : 'Submit Report'}
+                {submitting
+                  ? savedReportId
+                    ? 'Retrying AI Analysis...'
+                    : 'Submitting & Analyzing...'
+                  : savedReportId
+                  ? 'Retry AI Analysis'
+                  : 'Submit Report'}
               </button>
             </div>
           </div>

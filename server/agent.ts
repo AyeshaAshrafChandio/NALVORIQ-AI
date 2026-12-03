@@ -41,7 +41,7 @@ function getGeminiClient(): GoogleGenAI {
   if (!serverConfig.geminiApiKey || serverConfig.geminiApiKey === 'MY_GEMINI_API_KEY') {
     throw Object.assign(
       new Error('GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets.'),
-      { statusCode: 503 }
+      { statusCode: 424 }
     );
   }
   return new GoogleGenAI({
@@ -52,6 +52,95 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+function extractReadableErrorMessage(rawMsg: string): string {
+  const trimmed = rawMsg.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: { message?: string }; message?: string };
+      if (typeof parsed?.error?.message === 'string' && parsed.error.message.trim()) {
+        return parsed.error.message.trim();
+      }
+      if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+        return parsed.message.trim();
+      }
+    } catch {
+      // Fall back to raw message
+    }
+  }
+  return trimmed || 'AI agent operation failed.';
+}
+
+export function normalizeGeminiError(err: unknown): { status: number; message: string } {
+  const errObj = err as { status?: unknown; statusCode?: unknown; message?: unknown };
+  const rawStatus =
+    typeof errObj?.status === 'number'
+      ? errObj.status
+      : typeof errObj?.statusCode === 'number'
+      ? errObj.statusCode
+      : 500;
+  const rawMsg = err instanceof Error ? err.message : 'AI agent operation failed.';
+  const detail = extractReadableErrorMessage(rawMsg);
+
+  // Preserve explicit local RBAC 403 errors thrown by our own authorization checks
+  const isLocalAuthRejection =
+    typeof errObj?.statusCode === 'number' &&
+    errObj.statusCode === 403 &&
+    /^(Forbidden|Not authorized)/i.test(detail);
+  if (isLocalAuthRejection) {
+    return { status: 403, message: detail };
+  }
+
+  if (rawStatus === 429 || /RESOURCE_EXHAUSTED/i.test(rawMsg)) {
+    return {
+      status: 429,
+      message: 'Gemini free-tier rate limit reached. Please wait a moment and try again.',
+    };
+  }
+
+  // Upstream Gemini 403 / 502 / 503 / 504 must return 424 (Failed Dependency) rather than 403/502/503,
+  // because the reverse proxy intercepts 403 and 502-504 responses and replaces JSON with HTML.
+  if (
+    rawStatus === 403 ||
+    /PERMISSION_DENIED|free tier is not available|API_KEY_SERVICE_BLOCKED/i.test(rawMsg)
+  ) {
+    return {
+      status: 424,
+      message: `Gemini API permission denied (HTTP 403): ${detail} Check GEMINI_API_KEY and project access in Settings > Secrets.`,
+    };
+  }
+
+  if (rawStatus === 400 && /API_KEY_INVALID|API key not valid/i.test(rawMsg)) {
+    return {
+      status: 400,
+      message: `Gemini API key is invalid: ${detail} Update GEMINI_API_KEY in Settings > Secrets.`,
+    };
+  }
+
+  if (rawStatus === 502 || rawStatus === 503 || rawStatus === 504) {
+    return { status: 424, message: detail };
+  }
+
+  const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+  return { status, message: detail };
+}
+
+export function sanitizeBoundedList(
+  raw: unknown,
+  maxItems: number,
+  maxItemLength = 450
+): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item) => String(item ?? '').trim().slice(0, maxItemLength))
+    .filter((s) => s.length > 0)
+    .slice(0, maxItems);
+}
+
+export function boundedNonEmpty(raw: unknown, fallback: string, maxLength: number): string {
+  const cleaned = String(raw ?? '').trim().slice(0, maxLength);
+  return cleaned.length > 0 ? cleaned : fallback.slice(0, maxLength);
 }
 
 // --- Zod Input Schemas for the 11 Agent Tools ---
@@ -114,7 +203,7 @@ const UpdateReportStatusSchema = z.object({
 });
 
 // --- Gemini Function Declarations ---
-const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
+export const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
   analyze_drain_image: {
     name: 'analyze_drain_image',
     description:
@@ -203,8 +292,8 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
       properties: {},
     },
   },
-  recommend_cleanup_team: {
-    name: 'recommend_cleanup_team',
+  recommend_team_assignment: {
+    name: 'recommend_team_assignment',
     description:
       'Scores verified cleanup teams by geographic radius, availability, and capability match for a report (Admin only).',
     parameters: {
@@ -551,6 +640,7 @@ async function executeBackendTool(
       }
       const taskId = `task_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
       const logId = `log_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      const actorName = boundedNonEmpty(actor.name, 'Admin', 100);
 
       const writes = [
         {
@@ -561,12 +651,16 @@ async function executeBackendTool(
             id: taskId,
             reportId: report.id,
             teamId: team.id,
-            teamName: team.name,
-            teamMemberUids: team.memberUids || [],
+            teamName: team.name.slice(0, 120),
+            teamMemberUids: (team.memberUids || []).slice(0, 25),
             assignedByUid: actor.uid,
             status: 'assigned',
             priority: args.priority,
-            aiRecommendationReason: args.aiRecommendationReason,
+            aiRecommendationReason: boundedNonEmpty(
+              args.aiRecommendationReason,
+              'Administrator approved cleanup team dispatch.',
+              600
+            ),
           },
           serverTimestampFields: ['createdAt' as const, 'updatedAt' as const],
         },
@@ -588,12 +682,12 @@ async function executeBackendTool(
           fields: {
             id: logId,
             actorUid: actor.uid,
-            actorName: actor.name,
+            actorName,
             actorRole: 'admin',
             action: 'Assigned cleanup task',
             entityType: 'task',
             entityId: taskId,
-            details: `Assigned ${team.name} to report ${report.id}.`,
+            details: `Assigned ${team.name} to report ${report.id}.`.slice(0, 780),
           },
           serverTimestampFields: ['createdAt' as const],
         },
@@ -616,7 +710,10 @@ async function executeBackendTool(
               recipientUid === report.reporterId
                 ? 'Cleanup team assigned to your report'
                 : 'New cleanup task assigned',
-            message: `Team "${team.name}" has been assigned to report ${report.id} (${report.category}).`,
+            message: `Team "${team.name}" has been assigned to report ${report.id} (${report.category}).`.slice(
+              0,
+              580
+            ),
             type: 'assignment',
             reportId: report.id,
             taskId,
@@ -692,25 +789,49 @@ async function executeBackendTool(
 
     case 'update_report_status': {
       const args = UpdateReportStatusSchema.parse(rawArgs);
+      if (!isValidId(args.reportId)) {
+        throw Object.assign(new Error('Invalid reportId.'), { statusCode: 400 });
+      }
       if (actor.role !== 'admin' && actor.role !== 'team_member') {
-        throw new Error('Forbidden: Insufficient role to update report status.');
+        throw Object.assign(new Error('Forbidden: Insufficient role to update report status.'), {
+          statusCode: 403,
+        });
       }
       const reportDoc = await getDocument('reports', args.reportId, actor.idToken);
       if (!reportDoc) {
-        throw new Error('Report not found.');
+        throw Object.assign(new Error('Report not found.'), { statusCode: 404 });
       }
       const currentStatus = (reportDoc.status as ReportStatus) || 'submitted';
       if (!isValidReportStatusTransition(currentStatus, args.status, actor.role)) {
-        throw new Error(
-          `Invalid report status transition from "${currentStatus}" to "${args.status}" for role "${actor.role}".`
+        throw Object.assign(
+          new Error(
+            `Invalid report status transition from "${currentStatus}" to "${args.status}" for role "${actor.role}".`
+          ),
+          { statusCode: 400 }
         );
       }
       if (args.status === 'completed') {
         const taskId = typeof reportDoc.assignedTaskId === 'string' ? reportDoc.assignedTaskId : '';
         const taskDoc = taskId ? await getDocument('cleanup_tasks', taskId, actor.idToken) : null;
         if (!taskDoc || !taskDoc.latestEvidenceId) {
-          throw new Error(
-            'Cannot mark report completed without an assigned cleanup task and submitted before/after evidence.'
+          throw Object.assign(
+            new Error(
+              'Cannot mark report completed without an assigned cleanup task and submitted before/after evidence.'
+            ),
+            { statusCode: 400 }
+          );
+        }
+      }
+      if (actor.role === 'team_member') {
+        const taskId = typeof reportDoc.assignedTaskId === 'string' ? reportDoc.assignedTaskId : '';
+        const taskDoc = taskId ? await getDocument('cleanup_tasks', taskId, actor.idToken) : null;
+        const memberUids = Array.isArray(taskDoc?.teamMemberUids)
+          ? (taskDoc.teamMemberUids as string[])
+          : [];
+        if (!memberUids.includes(actor.uid)) {
+          throw Object.assign(
+            new Error('Forbidden: Only assigned cleanup team members can update this report status.'),
+            { statusCode: 403 }
           );
         }
       }
@@ -731,12 +852,16 @@ async function executeBackendTool(
             fields: {
               id: logId,
               actorUid: actor.uid,
-              actorName: actor.name,
+              actorName: boundedNonEmpty(actor.name, 'Operator', 100),
               actorRole: actor.role,
-              action: `Updated report status to ${args.status}`,
+              action: `Updated report status to ${args.status}`.slice(0, 120),
               entityType: 'report',
               entityId: args.reportId,
-              details: args.note || `Status updated from ${currentStatus} to ${args.status}`,
+              details: boundedNonEmpty(
+                args.note,
+                `Status updated from ${currentStatus} to ${args.status}`,
+                780
+              ),
             },
             serverTimestampFields: ['createdAt'],
           },
@@ -748,21 +873,57 @@ async function executeBackendTool(
 
     case 'get_report_history': {
       const args = ReportIdSchema.parse(rawArgs);
+      if (!isValidId(args.reportId)) {
+        throw Object.assign(new Error('Invalid reportId.'), { statusCode: 400 });
+      }
       const report = await getDocument('reports', args.reportId, actor.idToken);
       if (!report) {
-        return { found: false, history: [] };
+        return { found: false, history: [], task: null, evidence: null };
       }
-      const logs = await runVisibilityQuery(
-        'activity_logs',
-        'entityId',
-        args.reportId,
-        actor.idToken,
-        50
-      );
+      if (
+        actor.role !== 'admin' &&
+        actor.role !== 'team_member' &&
+        report.reporterId !== actor.uid
+      ) {
+        throw Object.assign(
+          new Error('Forbidden: Only the report owner, assigned crew, or an administrator can inspect report history.'),
+          { statusCode: 403 }
+        );
+      }
+
+      const logs =
+        actor.role === 'admin'
+          ? await runVisibilityQuery('activity_logs', 'entityId', args.reportId, actor.idToken, 50)
+          : (
+              await runVisibilityQuery('activity_logs', 'actorUid', actor.uid, actor.idToken, 50)
+            ).filter((entry) => entry.entityId === args.reportId);
+
+      let task: Record<string, unknown> | null = null;
+      let evidence: Record<string, unknown> | null = null;
+      if (typeof report.assignedTaskId === 'string' && isValidId(report.assignedTaskId)) {
+        try {
+          task = await getDocument('cleanup_tasks', report.assignedTaskId, actor.idToken);
+        } catch {
+          task = null;
+        }
+        if (task && typeof task.latestEvidenceId === 'string' && isValidId(task.latestEvidenceId)) {
+          try {
+            evidence = await getDocument('cleanup_evidence', task.latestEvidenceId, actor.idToken);
+          } catch {
+            evidence = null;
+          }
+        }
+      }
+
       return {
         found: true,
         reportStatus: report.status,
+        priority: report.priority,
+        createdAt: report.createdAt,
+        updatedAt: report.updatedAt,
         logs,
+        task,
+        evidence,
       };
     }
 
@@ -779,7 +940,7 @@ async function runToolAgentLoop(params: {
   actor: ActorUser;
   maxIterations?: number;
 }): Promise<{ finalText: string; toolTrace: ToolExecutionRecord[] }> {
-  const { ai, systemInstruction, userPrompt, allowedTools, actor, maxIterations = 6 } = params;
+  const { ai, systemInstruction, userPrompt, allowedTools, actor, maxIterations = 10 } = params;
   const declarations = allowedTools.map((t) => TOOL_DECLARATIONS[t]).filter(Boolean);
   const toolTrace: ToolExecutionRecord[] = [];
   const contents: Content[] = [{ role: 'user', parts: [{ text: userPrompt }] }];
@@ -876,7 +1037,26 @@ async function runToolAgentLoop(params: {
     contents.push({ role: 'user', parts: responseParts });
   }
 
-  throw new Error('AI agent exceeded maximum tool-calling iterations.');
+  // Final wrap-up synthesis without tools if tool calls filled the iteration budget
+  contents.push({
+    role: 'user',
+    parts: [
+      {
+        text: 'Stop calling tools now and return the final required JSON object using only the tool results already collected.',
+      },
+    ],
+  });
+  const finalResp = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents,
+    config: {
+      systemInstruction,
+    },
+  });
+  return {
+    finalText: (finalResp.text || '').trim(),
+    toolTrace,
+  };
 }
 
 function parseJsonFromAgent(rawText: string): Record<string, unknown> {
@@ -888,9 +1068,17 @@ function parseJsonFromAgent(rawText: string): Record<string, unknown> {
   const firstBrace = cleaned.indexOf('{');
   const lastBrace = cleaned.lastIndexOf('}');
   if (firstBrace === -1 || lastBrace === -1) {
-    throw new Error('Agent did not return structured JSON output.');
+    throw Object.assign(new Error('AI agent did not return structured JSON output.'), {
+      statusCode: 424,
+    });
   }
-  return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>;
+  try {
+    return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>;
+  } catch {
+    throw Object.assign(new Error('AI agent returned malformed JSON output.'), {
+      statusCode: 424,
+    });
+  }
 }
 
 // --- Express Router ---
@@ -923,6 +1111,33 @@ export function createAgentRouter() {
           return;
         }
         const input = parsedInput.data;
+        if (input.persist && input.reportId) {
+          if (!isValidId(input.reportId)) {
+            res.status(400).json({ error: 'Invalid reportId.' });
+            return;
+          }
+          const preCheckDoc = await getDocument('reports', input.reportId, actor.idToken);
+          if (!preCheckDoc) {
+            res.status(404).json({ error: 'Report not found.' });
+            return;
+          }
+          if (preCheckDoc.reporterId !== actor.uid && actor.role !== 'admin') {
+            res.status(403).json({ error: 'Not authorized to analyze this report.' });
+            return;
+          }
+          // Idempotency: if this report already has a persisted analysis, return it on retry
+          if (typeof preCheckDoc.aiAnalysisId === 'string' && isValidId(preCheckDoc.aiAnalysisId)) {
+            const existingAnalysis = await getDocument(
+              'report_analyses',
+              preCheckDoc.aiAnalysisId,
+              actor.idToken
+            );
+            if (existingAnalysis) {
+              res.json({ analysis: existingAnalysis, alreadyAnalyzed: true });
+              return;
+            }
+          }
+        }
         const ai = getGeminiClient();
 
         const systemInstruction = `You are the NALVORIQ AI Flood Prevention Agent.
@@ -1017,44 +1232,39 @@ imageUrl: ${input.imageUrl}`;
           reportId: input.reportId || 'draft_preview',
           analyzerUid: actor.uid,
           visibility: 'civic_public',
-          observedFromImage: Array.isArray(agentJson.observedFromImage)
-            ? agentJson.observedFromImage.map(String).slice(0, 20)
-            : [],
-          reportedByUser: Array.isArray(agentJson.reportedByUser)
-            ? agentJson.reportedByUser.map(String).slice(0, 20)
-            : [],
-          inferredDetails: Array.isArray(agentJson.inferredDetails)
-            ? agentJson.inferredDetails.map(String).slice(0, 20)
-            : [],
-          unknownOrMissing: Array.isArray(agentJson.unknownOrMissing)
-            ? agentJson.unknownOrMissing.map(String).slice(0, 20)
-            : [],
-          clarificationQuestions: Array.isArray(agentJson.clarificationQuestions)
-            ? agentJson.clarificationQuestions.map(String).slice(0, 10)
-            : [],
-          issueType: String(agentJson.issueType || input.category).slice(0, 100),
-          visibleDrainageCondition: String(
-            agentJson.visibleDrainageCondition || 'Visual inspection completed.'
-          ).slice(0, 400),
+          observedFromImage: sanitizeBoundedList(agentJson.observedFromImage, 20),
+          reportedByUser: sanitizeBoundedList(agentJson.reportedByUser, 20),
+          inferredDetails: sanitizeBoundedList(agentJson.inferredDetails, 20),
+          unknownOrMissing: sanitizeBoundedList(agentJson.unknownOrMissing, 20),
+          clarificationQuestions: sanitizeBoundedList(agentJson.clarificationQuestions, 10),
+          issueType: boundedNonEmpty(agentJson.issueType, input.category, 100),
+          visibleDrainageCondition: boundedNonEmpty(
+            agentJson.visibleDrainageCondition,
+            'Visual inspection completed.',
+            400
+          ),
           waterAccumulationLevel: safeWater,
           recommendedPriority: safePriority,
-          priorityCriteria: Array.isArray(agentJson.priorityCriteria)
-            ? agentJson.priorityCriteria.map(String).slice(0, 15)
-            : [],
+          priorityCriteria: sanitizeBoundedList(agentJson.priorityCriteria, 15),
           confidenceScore:
             typeof agentJson.confidenceScore === 'number'
               ? Math.max(0, Math.min(1, agentJson.confidenceScore))
               : 0.7,
-          confidenceReasoning: String(
-            agentJson.confidenceReasoning || 'Derived from submitted photo and description.'
-          ).slice(0, 600),
-          recommendedAction: String(
-            agentJson.recommendedAction || 'Queue for administrator review and team dispatch.'
-          ).slice(0, 400),
-          estimateDisclaimer: String(
-            agentJson.estimateDisclaimer ||
-              'AI Estimate: This assessment is generated from user-provided evidence and is not an official emergency services evaluation.'
-          ).slice(0, 300),
+          confidenceReasoning: boundedNonEmpty(
+            agentJson.confidenceReasoning,
+            'Derived from submitted photo and description.',
+            600
+          ),
+          recommendedAction: boundedNonEmpty(
+            agentJson.recommendedAction,
+            'Queue for administrator review and team dispatch.',
+            400
+          ),
+          estimateDisclaimer: boundedNonEmpty(
+            agentJson.estimateDisclaimer,
+            'AI Estimate: This assessment is generated from user-provided evidence and is not an official emergency services evaluation.',
+            300
+          ),
           duplicateCandidates: duplicateCandidates.slice(0, 10),
           toolCallsExecuted: toolTrace.slice(0, 20),
         };
@@ -1107,8 +1317,14 @@ imageUrl: ${input.imageUrl}`;
                   id: notifId,
                   recipientUid: String(reportDoc.reporterId),
                   senderUid: actor.uid,
-                  title: `AI analysis ready (${analysisPayload.recommendedPriority} priority)`,
-                  message: `Report ${input.reportId} was analyzed and queued for administrator review.`,
+                  title: `AI analysis ready (${analysisPayload.recommendedPriority} priority)`.slice(
+                    0,
+                    140
+                  ),
+                  message: `Report ${input.reportId} was analyzed and queued for administrator review.`.slice(
+                    0,
+                    580
+                  ),
                   type: 'ai_analysis',
                   reportId: input.reportId,
                   read: false,
@@ -1127,7 +1343,10 @@ imageUrl: ${input.imageUrl}`;
                   action: 'Completed AI report analysis',
                   entityType: 'report',
                   entityId: input.reportId,
-                  details: `Priority estimated as ${analysisPayload.recommendedPriority} using ${toolTrace.length} tool calls.`,
+                  details: `Priority estimated as ${analysisPayload.recommendedPriority} using ${toolTrace.length} tool calls.`.slice(
+                    0,
+                    780
+                  ),
                 },
                 serverTimestampFields: ['createdAt'],
               },
@@ -1143,12 +1362,8 @@ imageUrl: ${input.imageUrl}`;
           },
         });
       } catch (err) {
-        const status =
-          typeof (err as { statusCode?: number }).statusCode === 'number'
-            ? (err as { statusCode: number }).statusCode
-            : 500;
-        const msg = err instanceof Error ? err.message : 'AI analysis failed';
-        res.status(status).json({ error: msg });
+        const normalized = normalizeGeminiError(err);
+        res.status(normalized.status).json({ error: normalized.message });
       }
     }
   );
@@ -1172,7 +1387,7 @@ imageUrl: ${input.imageUrl}`;
         const { finalText, toolTrace } = await runToolAgentLoop({
           ai,
           systemInstruction: `You are the NALVORIQ Dispatch Coordinator Agent.
-Use get_report_details and recommend_cleanup_team to inspect the real report and registered verified teams.
+Use get_report_details, get_report_history, get_available_teams, and recommend_team_assignment to inspect the real report, its history, and registered verified teams.
 Never invent a cleanup team. If no verified available team exists, state that honestly.
 Return ONLY valid JSON:
 {
@@ -1182,7 +1397,12 @@ Return ONLY valid JSON:
   "rankedOptions": array
 }`,
           userPrompt: `Recommend the best verified cleanup team for reportId "${parsed.data.reportId}". Do NOT create the task yet; an administrator must approve first.`,
-          allowedTools: ['get_report_details', 'get_available_teams', 'recommend_cleanup_team'],
+          allowedTools: [
+            'get_report_details',
+            'get_report_history',
+            'get_available_teams',
+            'recommend_team_assignment',
+          ],
           actor,
         });
 
@@ -1193,7 +1413,7 @@ Return ONLY valid JSON:
             ? recommendation.recommendedTeamId
             : null;
         const recReason =
-          typeof recommendation.reasoning === 'string' ? recommendation.reasoning.slice(0, 600) : '';
+          typeof recommendation.reasoning === 'string' ? recommendation.reasoning.trim().slice(0, 600) : '';
 
         if (recTeamId) {
           const reportDoc = await getDocument('reports', parsed.data.reportId, actor.idToken);
@@ -1229,7 +1449,10 @@ Return ONLY valid JSON:
                     action: 'Proposed cleanup team assignment',
                     entityType: 'report',
                     entityId: parsed.data.reportId,
-                    details: `Proposed team ${recTeamId} for admin review (${toolTrace.length} tools).`,
+                    details: `Proposed team ${recTeamId} for admin review (${toolTrace.length} tools).`.slice(
+                      0,
+                      780
+                    ),
                   },
                   serverTimestampFields: ['createdAt'],
                 },
@@ -1241,11 +1464,8 @@ Return ONLY valid JSON:
 
         res.json({ recommendation, toolTrace });
       } catch (err) {
-        const status =
-          typeof (err as { statusCode?: number }).statusCode === 'number'
-            ? (err as { statusCode: number }).statusCode
-            : 500;
-        res.status(status).json({ error: err instanceof Error ? err.message : 'Recommendation failed' });
+        const normalized = normalizeGeminiError(err);
+        res.status(normalized.status).json({ error: normalized.message });
       }
     }
   );
@@ -1346,7 +1566,7 @@ Return ONLY valid JSON:
             fields: {
               id: logId,
               actorUid: actor.uid,
-              actorName: actor.name,
+              actorName: boundedNonEmpty(actor.name, 'Admin', 100),
               actorRole: 'admin',
               action:
                 action === 'reject_report'
@@ -1354,7 +1574,7 @@ Return ONLY valid JSON:
                   : 'Rejected AI team recommendation',
               entityType: 'report',
               entityId: reportId,
-              details: reason.trim(),
+              details: boundedNonEmpty(reason, 'Administrator decision recorded.', 780),
             },
             serverTimestampFields: ['createdAt' as const],
           },
@@ -1369,8 +1589,11 @@ Return ONLY valid JSON:
               id: notifId,
               recipientUid: reporterId,
               senderUid: actor.uid,
-              title: `Report ${reportId} reviewed`,
-              message: `Administrator marked report ${reportId} as rejected: ${reason.trim()}`,
+              title: `Report ${reportId} reviewed`.slice(0, 140),
+              message: `Administrator marked report ${reportId} as rejected: ${reason.trim()}`.slice(
+                0,
+                580
+              ),
               type: 'review_decision',
               reportId,
               read: false,
@@ -1382,9 +1605,8 @@ Return ONLY valid JSON:
         await commitWrites(writes, actor.idToken);
         res.json({ success: true, reportId, status: nextStatus });
       } catch (err) {
-        res.status(500).json({
-          error: err instanceof Error ? err.message : 'Failed to record rejection decision.',
-        });
+        const normalized = normalizeGeminiError(err);
+        res.status(normalized.status).json({ error: normalized.message });
       }
     }
   );
@@ -1480,20 +1702,18 @@ completionNotes: ${completionNotes}`,
           teamId: task.teamId,
           submittedByUid: actor.uid,
           beforeImageUrl,
-          ...(beforeImagePublicId ? { beforeImagePublicId } : {}),
+          ...(beforeImagePublicId ? { beforeImagePublicId: beforeImagePublicId.slice(0, 300) } : {}),
           afterImageUrl,
-          ...(afterImagePublicId ? { afterImagePublicId } : {}),
-          completionNotes,
+          ...(afterImagePublicId ? { afterImagePublicId: afterImagePublicId.slice(0, 300) } : {}),
+          completionNotes: boundedNonEmpty(completionNotes, 'Cleanup work completed.', 1500),
           aiVerificationStatus: statusVal,
-          aiVerificationSummary: String(
-            parsedAi.aiVerificationSummary || 'Before and after visual comparison completed.'
-          ).slice(0, 800),
-          aiObservedChanges: Array.isArray(parsedAi.aiObservedChanges)
-            ? parsedAi.aiObservedChanges.map(String).slice(0, 15)
-            : [],
-          aiConcerns: Array.isArray(parsedAi.aiConcerns)
-            ? parsedAi.aiConcerns.map(String).slice(0, 15)
-            : [],
+          aiVerificationSummary: boundedNonEmpty(
+            parsedAi.aiVerificationSummary,
+            'Before and after visual comparison completed.',
+            800
+          ),
+          aiObservedChanges: sanitizeBoundedList(parsedAi.aiObservedChanges, 15),
+          aiConcerns: sanitizeBoundedList(parsedAi.aiConcerns, 15),
           aiConfidence:
             typeof parsedAi.aiConfidence === 'number'
               ? Math.max(0, Math.min(1, parsedAi.aiConfidence))
@@ -1516,7 +1736,7 @@ completionNotes: ${completionNotes}`,
             fields: {
               status: 'under_review',
               latestEvidenceId: evidenceId,
-              progressNotes: completionNotes.slice(0, 1000),
+              progressNotes: boundedNonEmpty(completionNotes, 'Evidence submitted.', 1000),
             },
             serverTimestampFields: ['updatedAt' as const],
           },
@@ -1536,12 +1756,15 @@ completionNotes: ${completionNotes}`,
             fields: {
               id: logId,
               actorUid: actor.uid,
-              actorName: actor.name,
+              actorName: boundedNonEmpty(actor.name, 'Team Member', 100),
               actorRole: actor.role,
               action: 'Submitted & verified cleanup evidence',
               entityType: 'evidence',
               entityId: evidenceId,
-              details: `AI evidence check: ${statusVal}. Queued for admin final approval.`,
+              details: `AI evidence check: ${statusVal}. Queued for admin final approval.`.slice(
+                0,
+                780
+              ),
             },
             serverTimestampFields: ['createdAt' as const],
           },
@@ -1558,7 +1781,10 @@ completionNotes: ${completionNotes}`,
               recipientUid: reporterId,
               senderUid: actor.uid,
               title: 'Cleanup evidence submitted for review',
-              message: `Before-and-after photos were uploaded for report ${task.reportId}. AI assessment: ${statusVal}.`,
+              message: `Before-and-after photos were uploaded for report ${task.reportId}. AI assessment: ${statusVal}.`.slice(
+                0,
+                580
+              ),
               type: 'evidence_submitted',
               reportId: task.reportId,
               taskId: task.id,
@@ -1571,11 +1797,8 @@ completionNotes: ${completionNotes}`,
         await commitWrites(writes, actor.idToken);
         res.status(201).json({ evidence: evidenceDoc, toolTrace });
       } catch (err) {
-        const status =
-          typeof (err as { statusCode?: number }).statusCode === 'number'
-            ? (err as { statusCode: number }).statusCode
-            : 500;
-        res.status(status).json({ error: err instanceof Error ? err.message : 'Verification failed' });
+        const normalized = normalizeGeminiError(err);
+        res.status(normalized.status).json({ error: normalized.message });
       }
     }
   );
@@ -1612,11 +1835,95 @@ completionNotes: ${completionNotes}`,
         });
         res.json({ transcript: (resp.text || '').trim() });
       } catch (err) {
-        const status =
-          typeof (err as { statusCode?: number }).statusCode === 'number'
-            ? (err as { statusCode: number }).statusCode
-            : 500;
-        res.status(status).json({ error: err instanceof Error ? err.message : 'Transcription failed' });
+        const normalized = normalizeGeminiError(err);
+        res.status(normalized.status).json({ error: normalized.message });
+      }
+    }
+  );
+
+  // 6. Report audit timeline synthesis via get_report_details + get_report_history tools
+  router.post(
+    '/audit-history',
+    requireAuth,
+    express.json({ limit: '1mb' }),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const actor = req.user!;
+        const parsed = ReportIdSchema.safeParse(req.body);
+        if (!parsed.success || !isValidId(parsed.data.reportId)) {
+          res.status(400).json({ error: 'Valid reportId is required.' });
+          return;
+        }
+        const reportDoc = await getDocument('reports', parsed.data.reportId, actor.idToken);
+        if (!reportDoc) {
+          res.status(404).json({ error: 'Report not found.' });
+          return;
+        }
+        if (
+          actor.role !== 'admin' &&
+          actor.role !== 'team_member' &&
+          reportDoc.reporterId !== actor.uid
+        ) {
+          res.status(403).json({
+            error: 'Not authorized to run AI timeline audit for this report.',
+          });
+          return;
+        }
+
+        const ai = getGeminiClient();
+        const { finalText, toolTrace } = await runToolAgentLoop({
+          ai,
+          systemInstruction: `You are the NALVORIQ Audit & Accountability Agent.
+Call get_report_details and get_report_history for the given reportId.
+Summarize ONLY verified database facts from the returned report, task, evidence, and activity log records. Never fabricate timestamps or actions.
+Return ONLY valid JSON:
+{
+  "summary": string,
+  "currentStatus": string,
+  "eventCount": number,
+  "highlights": string[]
+}`,
+          userPrompt: `Compile a factual operational timeline audit for reportId "${parsed.data.reportId}".`,
+          allowedTools: ['get_report_details', 'get_report_history'],
+          actor,
+        });
+
+        const audit = parseJsonFromAgent(finalText);
+        res.json({
+          audit: {
+            summary: boundedNonEmpty(audit.summary, 'Timeline inspection completed.', 800),
+            currentStatus: boundedNonEmpty(audit.currentStatus, String(reportDoc.status || 'submitted'), 60),
+            eventCount: typeof audit.eventCount === 'number' ? audit.eventCount : 0,
+            highlights: sanitizeBoundedList(audit.highlights, 12, 300),
+          },
+          toolTrace,
+        });
+      } catch (err) {
+        const normalized = normalizeGeminiError(err);
+        res.status(normalized.status).json({ error: normalized.message });
+      }
+    }
+  );
+
+  // 7. Authenticated report status update backed by update_report_status tool
+  router.post(
+    '/update-status',
+    requireAuth,
+    express.json({ limit: '1mb' }),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const actor = req.user!;
+        const parsed = UpdateReportStatusSchema.safeParse(req.body);
+        if (!parsed.success || !isValidId(parsed.data.reportId)) {
+          res.status(400).json({ error: 'Valid reportId and status are required.' });
+          return;
+        }
+        const ai = getGeminiClient();
+        const result = await executeBackendTool('update_report_status', parsed.data, actor, ai);
+        res.json(result);
+      } catch (err) {
+        const normalized = normalizeGeminiError(err);
+        res.status(normalized.status).json({ error: normalized.message });
       }
     }
   );
